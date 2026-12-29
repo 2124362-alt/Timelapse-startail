@@ -1,0 +1,12 @@
+# 桌面版資料夾：exe、ffmpeg、手冊、個人設定和天空範圍都不上傳
+/彗星星軌/
+設定.json
+天空範圍/
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.venv/
+*.exe
+*.mp4
