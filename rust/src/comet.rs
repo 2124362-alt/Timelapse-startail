@@ -29,12 +29,14 @@ pub struct Params {
     pub outro: String,
     pub outro_len: usize,
     pub hold: usize,
+    pub glow: f32,      // 星點光暈的亮度，0 = 不用
+    pub glow_size: f32, // 光暈大小，1 = 標準
 }
 
 impl Default for Params {
     fn default() -> Self {
         Params { start: 0, end: 0, aspect: "16:9".into(), crop: 0.5, cropx: 0.5, margin: 0.0, tail: 56, infinite: false, threshold: 5.0,
-                 strength: 1.0, intro: 0, deflicker: "off".into(), clean: false, outro: "none".into(), outro_len: 0, hold: 0 }
+                 strength: 1.0, intro: 0, deflicker: "off".into(), clean: false, outro: "none".into(), outro_len: 0, hold: 0, glow: 0.0, glow_size: 1.0 }
     }
 }
 
@@ -49,6 +51,12 @@ impl Params {
     pub fn power(&self, i: usize) -> f32 {
         if self.intro == 0 || self.strength == 1.0 { return self.strength; }
         (1.0 + (self.strength as f64 - 1.0) * ((i as f64 - self.begin() as f64 + 1.0) / 30.0).min(1.0)) as f32
+    }
+    /// 第 i 張的光暈亮度：跟著開頭漸漸出現；尾巴收回成星點時跟著消失。
+    pub fn shine(&self, i: usize) -> f32 {
+        if self.glow <= 0.0 || i < self.begin() { return 0.0; }
+        let a = if self.intro > 0 { ((i - self.begin() + 1) as f32 / 30.0).min(1.0) } else { 1.0 };
+        self.glow * a * if self.outro == "shrink" { 1.0 - self.closing(i) as f32 } else { 1.0 }
     }
     /// 結尾時，幾張前留下的星光還剩多少。u = closing()。
     pub fn fade(&self, u: f64) -> Vec<f32> {
@@ -122,7 +130,7 @@ fn gain(q: &Sequence, p: &Params, g: &Geometry, mask: &SkyMask, ctl: Ctl) -> Res
 }
 
 type Stars = (Vec<u32>, Vec<[f32; 3]>);
-pub struct Item { f: B, b: Option<F>, ex: Option<Vec<Stars>>, lane: Option<B> }
+pub struct Item { f: B, b: Option<F>, ex: Option<Vec<Stars>>, lane: Option<B>, light: Option<Vec<f32>> }
 
 pub struct Comet {
     pub(crate) q: Arc<Sequence>,
@@ -144,7 +152,7 @@ pub struct Comet {
 
 /// 逐張累積的狀態。
 #[derive(Clone)]
-pub struct Trail { pub(crate) e: Vec<f32>, pub(crate) a: Vec<u16>, pub(crate) f: Vec<u8>, old: Option<(B, F)> }
+pub struct Trail { pub(crate) e: Vec<f32>, pub(crate) a: Vec<u16>, pub(crate) f: Vec<u8>, pub(crate) l: Vec<f32>, old: Option<(B, F)> }
 
 impl Comet {
     pub fn new(q: &Arc<Sequence>, p: &Params, mask: &SkyMask, planes: Option<Arc<Lanes>>, s: usize, ctl: Ctl) -> Res<Self> {
@@ -247,7 +255,7 @@ impl Comet {
             }
         }
         let lane = self.lane(i);
-        if i < self.p.begin() && lane.is_none() && !self.next_lane(i) { return Ok(Item { f, b: None, ex: None, lane: None }); }
+        if i < self.p.begin() && lane.is_none() && !self.next_lane(i) { return Ok(Item { f, b: None, ex: None, lane: None, light: None }); }
         let (b, fl, rough) = self.background(&f);
         let mut ex = vec![];
         let (mut uf, mut ur) = (Up::new(&fl, self.w, false), Up::new(&rough, self.w, false));
@@ -273,14 +281,49 @@ impl Comet {
             }
             ex.push((idx, val));
         }
-        Ok(Item { f, b: Some(b), ex: (i >= self.p.begin()).then_some(ex), lane })
+        let on = i >= self.p.begin();
+        let light = (on && self.p.glow > 0.0).then(|| self.light(self.bands.iter().zip(&ex).flat_map(|(&(y0, _), (idx, val))| {
+            idx.iter().zip(val).map(move |(&q, &v)| (q as usize % self.w, y0 + q as usize / self.w, v))
+        })));
+        Ok(Item { f, b: Some(b), ex: on.then_some(ex), lane, light })
     }
 
     pub fn trail(&self) -> Trail {
         let n = self.yb * self.w;
         let on = self.p.outro != "none" && self.p.outro_len > 0;
         let full = on && self.p.outro == "full" && !self.p.infinite;
-        Trail { e: vec![0.0; n * 3], a: vec![0; if on { n } else { 0 }], f: vec![0; if full { n * 3 } else { 0 }], old: None }
+        Trail { e: vec![0.0; n * 3], a: vec![0; if on { n } else { 0 }], f: vec![0; if full { n * 3 } else { 0 }],
+                l: vec![0.0; if self.p.glow > 0.0 { self.g.gw * self.g.gh * LIGHT * LIGHT * 3 } else { 0 }], old: None }
+    }
+
+    /// 一張照片的星光，縮到光暈用的小畫面（光暈很柔和，960 px 寬就夠）。各張獨立，可以平行算。
+    pub(crate) fn light(&self, px: impl Iterator<Item = (usize, usize, [f32; 3])>) -> Vec<f32> {
+        let (k, w) = (self.s / LIGHT, self.g.gw * LIGHT);
+        let mut l = vec![0f32; w * self.g.gh * LIGHT * 3];
+        for (x, y, v) in px {
+            let o = &mut l[(y / k * w + x / k) * 3..][..3];
+            let m = v[0].max(v[1]).max(v[2]) / 255.0;
+            let q = m * m / (k * k) as f32; // 只讓亮星明顯發光；暗星加總起來會讓天空起霧
+            for c in 0..3 { o[c] += v[c] * q; }
+        }
+        l
+    }
+
+    /// 光暈：亮芯、暈、大範圍的淡光三層，在 960 px 寬的畫面上算好，用的時候再平滑放大。
+    pub(crate) fn halo(&self, l: &[f32], amount: f32) -> F {
+        let (w, h) = (self.g.gw * LIGHT, self.g.gh * LIGHT);
+        let a = F { w, h, c: 3, d: l.to_vec() };
+        let z = self.p.glow_size.clamp(0.3, 3.0) as f64;
+        // 越大的光暈用越小的畫面算
+        let part = |q: usize, sigma: f64| {
+            let s = (sigma * z / (q * PREVIEW / LIGHT) as f64).max(0.6);
+            if q > 1 { Up::new(&blur(&area(&a, w / q, h / q), s), w, true).all(h) } else { blur(&a, s) }
+        };
+        let (x, (y, u)) = rayon::join(|| part(1, HALO[0].0), || rayon::join(|| part(2, HALO[1].0), || part(5, HALO[2].0)));
+        let k = [0, 1, 2].map(|i| HALO[i].1 * amount * if i > 0 { (z * z) as f32 } else { 1.0 });
+        let mut o = x;
+        for ((v, &b), &c) in o.d.iter_mut().zip(&y.d).zip(&u.d) { *v = (*v * k[0] + b * k[1] + c * k[2]).max(0.0); }
+        o
     }
 
     pub(crate) fn patch(&self, f: &mut B, m: &B, b: &F, old: Option<&(B, F)>) {
@@ -304,7 +347,7 @@ impl Comet {
     }
 
     pub fn step(&self, i: usize, it: Item, tr: &mut Trail, want: bool) -> Option<B> {
-        let Item { mut f, b, ex, lane } = it;
+        let Item { mut f, b, ex, lane, light } = it;
         if let (Some(l), Some(b)) = (&lane, &b) { self.patch(&mut f, l, b, tr.old.as_ref()); }
         tr.old = if self.next_lane(i) { b.clone().map(|b| (f.clone(), b)) } else { None };
         let Some(ex) = ex else { return want.then_some(f) };
@@ -312,6 +355,7 @@ impl Comet {
         let (w, p) = (self.w, &self.p);
         let (d, k, u) = (p.decay(), p.power(i), p.closing(i));
         let step = self.bands[0].1 * w;
+        if let Some(l) = &light { gather(&mut tr.l, l); }
         let (on, full) = (!tr.a.is_empty(), !tr.f.is_empty());
         let now = (i - p.start) as u16;
         let ages: Option<Vec<f32>> = (want && u > 0.0 && on && (p.outro != "full" || full)).then(|| p.fade(u));
@@ -354,7 +398,23 @@ impl Comet {
                 }
                 blend(f, &b, t, w, self.bands[n].0, true);
             });
+        let z = p.shine(i);
+        if want && z > 0.0 && !tr.l.is_empty() { self.shed(&mut f, &self.halo(&tr.l, z)); }
         want.then_some(f)
+    }
+
+    /// 把光暈疊上去（濾色：越亮的地方加得越少，不會過曝成一片），只加在天空。
+    fn shed(&self, f: &mut B, g: &F) {
+        let (w, n) = (self.w, 64);
+        f.d[..self.yb * w * 3].par_chunks_mut(n * w * 3).enumerate().for_each(|(k, d)| {
+            let mut up = Up::new(g, w, true);
+            let mut r = vec![];
+            for (j, o) in d.chunks_exact_mut(w * 3).enumerate() {
+                up.row(k * n + j, &mut r);
+                let m = self.m.row(k * n + j);
+                for ((o, g), &m) in o.chunks_exact_mut(3).zip(r.chunks_exact(3)).zip(m) { screen(o, g, m); }
+            }
+        });
     }
 
     /// 依序處理 first..=last；workers 條執行緒同時讀照片。
@@ -388,6 +448,21 @@ impl Comet {
             Ok(())
         })
     }
+}
+
+/// 和前面幾張的星光混合（各半），星星閃爍時光暈才不會跟著跳。
+pub(crate) fn gather(l: &mut [f32], new: &[f32]) {
+    l.par_chunks_mut(1 << 16).zip(new.par_chunks(1 << 16)).for_each(|(a, b)| a.iter_mut().zip(b).for_each(|(a, &b)| *a = 0.5 * (*a + b)));
+}
+
+const LIGHT: usize = 2; // 光暈用的畫面倍率（480 格 × 2 = 960 px）
+
+/// 三層光暈的（半徑, 亮度）。半徑以 1920 px 寬的畫面計。
+const HALO: [(f64, f32); 3] = [(3.4, 18.0), (10.0, 40.0), (22.0, 28.0)];
+
+#[inline(always)]
+pub(crate) fn screen(o: &mut [u8], g: &[f32], m: f32) {
+    for c in 0..3 { o[c] = (o[c] as f32 + (g[c] * m).clamp(0.0, 255.0) * (1.0 - o[c] as f32 / 255.0) + 0.5) as u8; }
 }
 
 /// 把星軌疊回當張照片。沒有星軌的地方完全是原本的畫面。

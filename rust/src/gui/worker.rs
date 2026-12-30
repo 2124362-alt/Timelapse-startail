@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 pub enum Msg {
     Image { img: B, i: usize, play: bool },
     Busy(String, usize, usize),
-    Idle,
+    Idle(u64), // 第幾號請求做完了
     Ended,
     PreviewError(String),
     Progress(String, usize, usize),
@@ -36,20 +36,23 @@ impl Post {
 pub struct View { pub q: Arc<Sequence>, pub p: Params, pub sky: Arc<SkyMask>, pub planes: Option<Arc<Lanes>> }
 pub enum Req { Stop, Release, Source(View, usize), Still(View, usize), Play(View, usize, f64), Quit }
 
-type Desk = (Option<Req>, Arc<AtomicBool>);
-pub struct PreviewThread { desk: Arc<(Mutex<Desk>, Condvar)>, join: Option<std::thread::JoinHandle<()>> }
+type Desk = (Option<(u64, Req)>, Arc<AtomicBool>);
+pub struct PreviewThread { count: std::cell::Cell<u64>, desk: Arc<(Mutex<Desk>, Condvar)>, join: Option<std::thread::JoinHandle<()>> }
 
 impl PreviewThread {
     pub fn new(post: Post) -> Self {
         let desk: Arc<(Mutex<Desk>, Condvar)> = Default::default();
         let d = desk.clone();
         let join = std::thread::spawn(move || run(d, post));
-        PreviewThread { desk, join: Some(join) }
+        PreviewThread { count: Default::default(), desk, join: Some(join) }
     }
+    /// 最新一個請求的編號。舊請求的「做完了」可能晚到，要靠它分辨。
+    pub fn latest(&self) -> u64 { self.count.get() }
     /// 新的請求會中斷舊的。
     pub fn ask(&self, r: Req) {
+        self.count.set(self.count.get() + 1);
         let mut d = self.desk.0.lock().unwrap();
-        d.0 = Some(r);
+        d.0 = Some((self.count.get(), r));
         d.1.store(true, Relaxed);
         self.desk.1.notify_one();
     }
@@ -66,7 +69,7 @@ struct Hold { v: Option<(Key, View, Preview)>, shown: Option<usize> }
 fn run(desk: Arc<(Mutex<Desk>, Condvar)>, post: Post) {
     let mut h = Hold { v: None, shown: None };
     loop {
-        let (r, stop) = {
+        let ((no, r), stop) = {
             let mut d = desk.0.lock().unwrap();
             while d.0.is_none() { d = desk.1.wait(d).unwrap(); }
             d.1 = Arc::new(AtomicBool::new(false));
@@ -78,13 +81,13 @@ fn run(desk: Arc<(Mutex<Desk>, Condvar)>, post: Post) {
             Req::Release => { h.v = None; h.shown = None; Ok(()) }
             Req::Source(v, i) => source(&mut h, &post, &v, i),
             Req::Still(v, i) => still(&mut h, &post, &stop, v, i, false),
-            Req::Play(v, i, fps) => play(&mut h, &post, &stop, v, i, fps),
+            Req::Play(v, i, fps) => play(&mut h, &post, &stop, v, i, fps, no),
         })).unwrap_or_else(|_| { h.v = None; Err("內部錯誤，請再試一次".into()) });
         match done {
             Err(e) if e == "quit" => return,
             Err(e) if e == CANCELLED => {}
             Err(e) => post.send(Msg::PreviewError(e)),
-            Ok(()) => if desk.0.lock().unwrap().0.is_none() { post.send(Msg::Idle) },
+            Ok(()) => if desk.0.lock().unwrap().0.is_none() { post.send(Msg::Idle(no)) },
         }
     }
 }
@@ -116,11 +119,11 @@ fn still(h: &mut Hold, post: &Post, stop: &AtomicBool, v: View, i: usize, deep: 
     Ok(())
 }
 
-fn play(h: &mut Hold, post: &Post, stop: &AtomicBool, v: View, i: usize, fps: f64) -> Res<()> {
+fn play(h: &mut Hold, post: &Post, stop: &AtomicBool, v: View, i: usize, fps: f64, no: u64) -> Res<()> {
     let i = if i < v.p.start || i >= v.p.end { v.p.start } else { i };
     let (end, hold) = (v.p.end, v.p.hold);
     still(h, post, stop, v, i, true)?;
-    post.send(Msg::Idle);
+    post.send(Msg::Idle(no));
     h.shown = None;
     let ctl = Ctl { stop, tell: &|_, _| {} };
     let gap = Duration::from_secs_f64(1.0 / fps);

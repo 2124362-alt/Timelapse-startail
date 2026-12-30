@@ -122,6 +122,7 @@ pub fn slide(ui: &mut Ui, name: &str, v: &mut f64, lo: f64, hi: f64, step: f64, 
         let old = *v;
         let r = track(ui, name, v, lo, hi, step, &[]);
         if !tip.is_empty() { r.on_hover_text(tip); }
+        if *v != old && step < 1.0 { *v = (*v / step).round() / (1.0 / step).round(); } // 1.9 不要存成 1.9000000000000001
         *v != old
     }).inner
 }

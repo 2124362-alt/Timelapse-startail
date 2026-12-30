@@ -1,6 +1,6 @@
 [package]
 name = "comet-engine"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
 description = "彗星星軌的運算引擎（Rust 版）"
 
@@ -37,3 +37,10 @@ lto = "thin"
 codegen-units = 4
 debug = false
 strip = true
+
+# 試做時用：編譯快很多，執行速度差不多
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

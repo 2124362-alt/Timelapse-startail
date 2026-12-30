@@ -76,6 +76,10 @@ fn a(dir: &str, folder: &str) -> usize {
     t.click("不變淡（星軌一直累積）");
     ok!(t, "不變淡", t.a().p.infinite, "");
     t.click("不變淡（星軌一直累積）");
+    // 光暈
+    ok!(t, "光暈預設關閉", t.a().p.glow == 0.0 && !t.has("光暈大小"), "");
+    t.slider("星點光暈", 0.6); t.h.step(); t.slider("光暈大小", 0.5); let n = t.a().shown; t.settle();
+    ok!(t, "星點光暈", t.a().p.glow == 0.6 && t.a().p.glow_size == 1.25 && t.a().shown > n, (t.a().p.glow, t.a().p.glow_size));
     // 飛機、開頭、結尾
     t.click("去除飛機和衛星，保留流星");
     t.until(60.0, |a| !a.working()); t.settle();
@@ -146,6 +150,7 @@ fn a(dir: &str, folder: &str) -> usize {
     // 重開
     let mut t = T::new(dir); t.bad = 0; let sec = t.open(folder);
     let (p2, s2) = (t.a().p.clone(), t.a().s.clone());
+    ok!(t, "重開還原光暈", p2.glow == 0.6 && p2.glow_size == 1.25, "");
     ok!(t, "重開還原全部設定", format!("{p:?}") == format!("{p2:?}") && s == s2, (sec, t.a().q.as_ref().unwrap().reread, &p2, &s2));
     let same = t.a().canvas.mask.clone().unwrap().d == m.d; ok!(t, "重開還原天空範圍", same, "");
     t.click("重新自動判斷"); t.settle(); let e = t.a().info.as_ref().unwrap().edited; ok!(t, "重新自動判斷", !e && t.a().canvas.editing, ""); t.click("完成修改"); t.until(60.0, |a| !a.working()); t.settle();

@@ -130,7 +130,8 @@ pub fn timed(p: &Params, v: &Saved) -> Params {
 pub fn pack(q: &Sequence, p: &Params, s: &Saved, mut old: Map<String, Value>) -> Map<String, Value> {
     let r = |v: f32| (v as f64 * 100.0).round() / 100.0;
     let prm = json!({"aspect": p.aspect, "crop": p.crop, "cropx": p.cropx, "margin": p.margin as i64, "tail": p.tail, "infinite": p.infinite,
-                     "threshold": r(p.threshold), "strength": r(p.strength), "deflicker": p.deflicker, "clean": p.clean, "outro": p.outro});
+                     "threshold": r(p.threshold), "strength": r(p.strength), "deflicker": p.deflicker, "clean": p.clean, "outro": p.outro,
+                     "glow": r(p.glow), "glow_size": r(p.glow_size)});
     for k in ["scene", "scenes"] { old.shift_remove(k); }
     for (k, v) in [("params", prm), ("intro", json!(s.intro)), ("outro_sec", json!(s.outro)), ("hold_sec", json!(s.hold)),
                    ("first", json!(q.name(p.start))), ("last", json!(q.name(p.end))), ("size", json!(s.size)), ("fps", json!(s.fps)),

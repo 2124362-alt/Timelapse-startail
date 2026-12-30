@@ -512,7 +512,7 @@ impl App {
                 }
                 Msg::Busy(t, k, n) if self.task.is_none() => { self.busy = Some((k, n)); self.status = format!("{t}…") + &if n > 0 { format!(" {k}/{n}") } else { String::new() }; }
                 Msg::Busy(..) => {}
-                Msg::Idle => if self.task.is_none() && self.later.is_none() { self.busy = None; self.status.clear(); },
+                Msg::Idle(no) => if no == self.preview.latest() && self.task.is_none() && self.later.is_none() { self.busy = None; self.status.clear(); },
                 Msg::Ended => self.playing = false,
                 Msg::PreviewError(e) => { self.playing = false; if self.task.is_none() { self.busy = None; self.status = format!("預覽失敗：{e}"); } }
                 Msg::Progress(t, k, n) => if let Some((x, _)) = &self.task {
@@ -675,6 +675,12 @@ impl App {
             ch |= check(ui, &mut self.p.infinite, "不變淡（星軌一直累積）");
             let mut s = (self.p.strength as f64 * 100.0).round();
             if slide(ui, "尾巴亮度", &mut s, 30.0, 200.0, 1.0, |v| format!("{v:.0}%"), "") { self.p.strength = (s / 100.0) as f32; ch = true; }
+            let mut g = (self.p.glow as f64 * 100.0).round();
+            if slide(ui, "星點光暈", &mut g, 0.0, 100.0, 1.0, |v| if v == 0.0 { "不用".into() } else { format!("{v:.0}%") }, "讓星軌最前端的星點發光，越亮的星越明顯。這是加上去的效果") { self.p.glow = (g / 100.0) as f32; ch = true; }
+            if self.p.glow > 0.0 {
+                let mut g = (self.p.glow_size as f64 * 100.0).round();
+                if slide(ui, "光暈大小", &mut g, 50.0, 200.0, 5.0, |v| format!("{v:.0}%"), "") { self.p.glow_size = (g / 100.0) as f32; ch = true; }
+            }
             let mut s = self.p.threshold as f64;
             if slide(ui, "星光門檻", &mut s, 2.0, 30.0, 1.0, |v| format!("{v:.0}"), "比周圍天空亮多少才算星星。調高可去除雜訊，調低可保留更暗的星") { self.p.threshold = s as f32; ch = true; }
             hint(ui, "天空有雜點就調高門檻；想看到更多暗星就調低。");

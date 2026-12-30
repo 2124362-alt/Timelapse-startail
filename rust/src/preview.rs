@@ -1,5 +1,5 @@
 //! 1920 px 預覽：只處理有星光的像素，並記住每張的星光，拉滑桿時不必重算。
-use crate::comet::{blend, Comet, Params, Trail};
+use crate::comet::{blend, gather, screen, Comet, Params, Trail};
 use crate::img::*;
 use crate::movers::Lanes;
 use crate::photo::PREVIEW;
@@ -25,6 +25,7 @@ pub struct Preview {
     pub c: Comet,
     shelf: Mutex<Shelf>,
     t: Trail,
+    small: Option<F>, // 播放用的一半大小天空權重
     kept: Option<((usize, usize, usize, bool), usize, Trail)>, // 結尾開始前的狀態，在結尾裡拖曳不用從頭疊
 }
 
@@ -42,9 +43,18 @@ impl Preview {
     pub fn new(q: &Arc<Sequence>, p: &Params, sky: &SkyMask, planes: Option<Arc<Lanes>>, ctl: Ctl) -> Res<Preview> {
         let c = Comet::new(q, p, sky, planes, PREVIEW, ctl)?;
         let t = c.trail();
-        Ok(Preview { c, shelf: Mutex::default(), t, kept: None })
+        let small = (p.glow > 0.0).then(|| area(&c.m, c.w / 2, c.yb / 2));
+        Ok(Preview { c, shelf: Mutex::default(), t, small, kept: None })
     }
-    pub fn set(&mut self, p: &Params) { self.c.p = p.clone(); }
+    pub fn set(&mut self, p: &Params) {
+        self.c.p = p.clone();
+        if p.glow > 0.0 && self.small.is_none() { self.small = Some(area(&self.c.m, self.c.w / 2, self.c.yb / 2)); }
+    }
+
+    fn light(&self, r: &Stars) -> Option<Vec<f32>> {
+        let w = self.c.w;
+        (self.c.p.glow > 0.0).then(|| self.c.light(r.0.iter().zip(&r.1).map(|(&q, v)| (q as usize % w, q as usize / w, v.map(|v| v as f32 / GAIN)))))
+    }
 
     fn gain(&self, i: usize) -> Option<F> { self.c.gains.as_ref().map(|g| self.c.gain_map(&g[i - self.c.p.start])) }
 
@@ -134,7 +144,7 @@ impl Preview {
     }
 
     /// 把目前的星軌疊到第 i 張。播放時用一半尺寸，畫面才跟得上。
-    fn compose(&self, i: usize, half: bool, base: Base) -> B {
+    fn compose(&self, i: usize, half: bool, base: Base, halo: Option<F>) -> B {
         let c = &self.c;
         let p = &c.p;
         let q = 1 + half as usize;
@@ -159,6 +169,10 @@ impl Preview {
             if k != 1.0 { x.d.iter_mut().for_each(|v| *v *= k); }
             e = Some(x);
         }
+        let z = p.shine(i);
+        let halo = (!plain && z > 0.0 && !self.t.l.is_empty()).then(|| {
+            (halo.unwrap_or_else(|| c.halo(&self.t.l, z)), self.small.as_ref().filter(|_| half).unwrap_or(&c.m))
+        });
         let n = h.div_ceil(8);
         f.d.par_chunks_mut(n * w * 3).enumerate().for_each(|(k, d)| {
             let y = k * n;
@@ -173,6 +187,13 @@ impl Preview {
             if let (Some(e), true) = (&e, y < yb) {
                 let m = (d.len() / (w * 3)).min(yb - y);
                 blend(&mut d[..m * w * 3], &bg, &e.d[y * w * 3..][..m * w * 3], w, y, false);
+                if let Some((g, s)) = &halo {
+                    let (mut up, s, mut r) = (Up::new(g, w, true), *s, vec![]);
+                    for j in 0..m {
+                        up.row(y + j, &mut r);
+                        for ((o, g), &m) in d[j * w * 3..][..w * 3].chunks_exact_mut(3).zip(r.chunks_exact(3)).zip(s.row(y + j)) { screen(o, g, m); }
+                    }
+                }
             }
         });
         f
@@ -192,32 +213,50 @@ impl Preview {
         let from = first;
         while first <= i {
             let last = (first + 23).min(i);
-            let s: Vec<Stars> = (first..=last).into_par_iter().map(|j| { ctl.check()?; self.sparse(j) }).collect::<Res<_>>()?;
-            for (j, r) in (first..).zip(&s) {
+            // 光暈每張減半，只有最後十幾張有影響（停在結尾開始前的那張也要）
+            let near = |j: usize| j + 14 > i || (deep && (j..j + 14).contains(&p.end.saturating_sub(p.outro_len)));
+            let s: Vec<(Stars, Option<Vec<f32>>)> = (first..=last).into_par_iter().map(|j| {
+                ctl.check()?;
+                let r = self.sparse(j)?;
+                let l = if near(j) { self.light(&r) } else { None };
+                Ok((r, l))
+            }).collect::<Res<_>>()?;
+            for (j, (r, l)) in (first..).zip(&s) {
                 self.feed(j, r);
+                if let Some(l) = l { gather(&mut self.t.l, l); }
                 if deep && j + p.outro_len == p.end { self.kept = Some((key, j, self.t.clone())); }
             }
             (ctl.tell)(last + 1 - from, i + 1 - from);
             first = last + 1;
         }
         ctl.check()?;
-        Ok(self.compose(i, false, self.base(i, false)?))
+        Ok(self.compose(i, false, self.base(i, false)?, None))
     }
 
     /// 接在 frame(first - 1) 之後，依序交出半尺寸畫面。each 負責控制速度。
     pub fn play(&mut self, first: usize, last: usize, ctl: Ctl, mut each: impl FnMut(usize, B) -> Res<()>) -> Res<()> {
         let begin = self.c.p.begin();
-        let mut ahead: VecDeque<(Option<Stars>, Base)> = VecDeque::new();
+        let mut ahead: VecDeque<(Option<Stars>, Base, Option<F>)> = VecDeque::new();
         for i in first..=last {
             ctl.check()?;
             if ahead.is_empty() {
-                ahead = (i..=(i + 7).min(last)).into_par_iter()
-                    .map(|j| Ok((if j >= begin { Some(self.sparse(j)?) } else { None }, self.base(j, true)?)))
-                    .collect::<Res<Vec<_>>>()?.into();
+                let v: Vec<(Option<Stars>, Base, Option<Vec<f32>>)> = (i..=(i + 7).min(last)).into_par_iter().map(|j| {
+                    let r = if j >= begin { Some(self.sparse(j)?) } else { None };
+                    let l = r.as_ref().and_then(|r| self.light(r));
+                    Ok((r, self.base(j, true)?, l))
+                }).collect::<Res<_>>()?;
+                // 光暈的混合要照順序，模糊可以各張一起算
+                let lit: Vec<Option<(Vec<f32>, f32)>> = v.iter().enumerate().map(|(k, x)| {
+                    gather(&mut self.t.l, x.2.as_ref()?);
+                    let z = self.c.p.shine(i + k);
+                    (z > 0.0).then(|| (self.t.l.clone(), z))
+                }).collect();
+                let halo: Vec<Option<F>> = lit.par_iter().map(|x| x.as_ref().map(|(l, z)| self.c.halo(l, *z))).collect();
+                ahead = v.into_iter().zip(halo).map(|((r, b, _), h)| (r, b, h)).collect();
             }
-            let (r, b) = ahead.pop_front().unwrap();
+            let (r, b, h) = ahead.pop_front().unwrap();
             if let Some(r) = &r { self.feed(i, r); }
-            each(i, self.compose(i, true, b))?;
+            each(i, self.compose(i, true, b, h))?;
         }
         Ok(())
     }
