@@ -162,7 +162,9 @@ fn a(dir: &str, folder: &str) -> usize {
     }
     t.m().start_stack(&format!("{dir}/no.jpg")); t.until(60.0, |a| a.status.contains("疊星軌") && a.status.contains('/')); t.click("取消"); let s = t.until(30.0, |a| !a.working()); t.settle();
     ok!(t, "疊星軌中途取消", !std::path::Path::new(&format!("{dir}/no.jpg")).exists() && t.a().ask.is_none(), s);
-    let at = t.a().t; t.m().seek(0); t.settle(); t.click("整段疊成一張星軌照片"); t.h.step(); t.h.step(); let ok = t.say("這張不在輸出範圍內"); ok!(t, "範圍外的照片會提醒", ok, ""); t.close_dialog(); t.m().seek(at); t.settle();
+    let at = t.a().t; t.m().seek(0); t.settle(); for b in ["存成彗星星軌照片", "整段疊成一張星軌照片"] { t.click(b); t.h.step(); t.h.step(); let ok = t.say("這張不在輸出範圍內"); ok!(t, "範圍外的照片會提醒", ok, b); t.close_dialog(); t.settle(); }
+    let top = |n: &str| t.h.get_by_role_and_label(Role::Button, n).rect().top();
+    let (one, all) = (top("存成彗星星軌照片"), top("整段疊成一張星軌照片")); ok!(t, "彗星星軌照片排在前面", one < all, (one, all)); t.m().seek(at); t.settle();
     let (p, s, m) = (t.a().p.clone(), t.a().s.clone(), t.a().canvas.mask.clone().unwrap());
     t.m().save(); let mut bad = t.bad; drop(t);
     // 重開

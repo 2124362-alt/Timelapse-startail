@@ -1,6 +1,6 @@
 [package]
 name = "comet-engine"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "彗星星軌的運算引擎（Rust 版）"
 

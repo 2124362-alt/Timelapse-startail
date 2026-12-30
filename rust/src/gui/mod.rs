@@ -764,9 +764,10 @@ impl App {
                 ui.allocate_ui_with_layout(vec2(64.0, 28.0), Layout::left_to_right(Align::Center), |ui| { ui.set_min_width(64.0); ui.label("照片大小"); });
                 if combo(ui, "photo", &mut self.s.full, &[(big.as_str(), true, true), (small.as_str(), false, true)]) { self.saver = Some(Instant::now()); }
             });
+            let one = !self.working() && primary(ui, "存成彗星星軌照片");
+            hint(ui, "就是目前畫面這張，帶著彗星尾巴和光暈。先把時間軸拉到喜歡的那張再按。");
             let all = !self.working() && button(ui, "整段疊成一張星軌照片", false);
-            hint(ui, "把範圍內每一張的星光疊成完整星軌。地景用目前畫面這張，先把時間軸拉到喜歡的那張再按。");
-            let one = !self.working() && button(ui, "把目前這張存成照片", false);
+            hint(ui, "把範圍內每一張的星光疊成完整星軌，地景用目前畫面這張。");
             if all || one { self.ask_photo(all, frame); }
         });
         if self.cached > 0 {
