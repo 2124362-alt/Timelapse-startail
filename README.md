@@ -1,6 +1,14 @@
 # 彗星星軌
 
-把縮時照片做成星星拖著尾巴的影片（Windows）。只使用實際拍到的像素，不補幀、不生成內容，也不會改動原照片。
+把縮時照片做成星星拖著尾巴的影片（Windows）。星軌只使用實際拍到的像素，不補幀、不生成內容，也不會改動原照片。
+
+## 下載
+
+到 [Releases](https://github.com/2124362-alt/Timelapse-startail/releases) 下載壓縮檔，解壓縮後把 `ffmpeg.exe` 放在 `彗星星軌.exe` 旁邊即可使用。
+
+- 需要 64 位元 Windows，以及支援 AVX2 的處理器（約 2013 年以後）
+- `ffmpeg.exe` 沒有附在裡面，請到 [ffmpeg.org](https://ffmpeg.org/download.html) 下載。沒有它仍可預覽和存圖，只是不能輸出影片
+- 程式沒有數位簽章，第一次執行時 Windows 可能會跳出提醒
 
 ## 功能
 
@@ -15,36 +23,16 @@
 
 支援 JPG、TIFF、PNG 連號照片。
 
-## 執行
+## 自己編譯
 
-需要 Python 3.12 和 [ffmpeg](https://ffmpeg.org/download.html)。`ffmpeg.exe` 放進 `原始碼` 資料夾，或加入 PATH。
-
-```powershell
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python 原始碼\app.py
-```
-
-## 打包成 exe
-
-```powershell
-cd 原始碼
-..\.venv\Scripts\pyinstaller --noconfirm --onefile --windowed --name 彗星星軌 --icon icon.ico --exclude-module tkinter --exclude-module PySide6.QtNetwork --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick app.py
-```
-
-完成後在 `原始碼\dist`，把 `ffmpeg.exe` 放在 exe 旁邊即可使用。
-
-## 程式結構
-
-| 檔案 | 內容 |
-|---|---|
-| `app.py` | 介面 |
-| `engine.py` | 讀照片、尾巴計算、影片輸出 |
-| `skymask.py` | 分離天空與地景 |
-| `movers.py` | 找出飛機和衛星 |
-| `cache.py` | 預覽快取 |
+程式用 Rust 寫成，原始碼和說明在 [`rust/`](rust/README.md)。
 
 ## 已知限制
 
 - 極暗、又剛好壓在飛機線上的流星，可能會被切到一部分
 - 橫跨連續兩張照片的流星，可能被當成飛機
+- 開著近千張照片時約用 2 GB 記憶體，輸出 4K 時約 3 GB
+
+## 授權
+
+使用的開源套件與授權列在 [`rust/THIRD-PARTY.txt`](rust/THIRD-PARTY.txt)。

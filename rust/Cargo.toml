@@ -1,0 +1,39 @@
+[package]
+name = "comet-engine"
+version = "0.1.0"
+edition = "2021"
+description = "彗星星軌的運算引擎（Rust 版）"
+
+[[bin]]
+name = "comet"
+path = "src/main.rs"
+
+[[bin]]
+name = "comet-star"
+path = "src/app.rs"
+
+[lib]
+name = "comet_engine"
+path = "src/lib.rs"
+
+[dependencies]
+rayon = "1"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+md5 = "0.7"
+crc32fast = "1"
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg", "ico"] }
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+egui = "0.32"
+rfd = { version = "0.15", default-features = false }
+
+[dev-dependencies]
+egui_kittest = "0.32"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+strip = true
