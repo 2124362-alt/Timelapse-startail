@@ -202,15 +202,31 @@ fn b(dir: &str, folder: &str) -> usize {
     // 場景 2 當作沒開過
     let k = comet_engine::store::key(t.a().q.as_ref().unwrap(), sc[1]); let n = comet_engine::cache::norm(folder); t.m().store.data["folders"][&n]["scenes"].as_object_mut().unwrap().shift_remove(&k);
     t.click("多個場景一次輸出…"); t.h.step(); t.h.step();
-    ok!(t, "排隊視窗", t.say("沿用目前的設定") && t.has("開始輸出 1 個") || t.has("開始輸出 2 個"), ""); 
+    ok!(t, "排隊視窗", t.say("1080p 29.97 fps") && (t.has("開始輸出 1 個") || t.has("開始輸出 2 個")), ""); 
     for i in 1..=3 { let on = if let Some(Ask::Queue { rows, .. }) = &t.a().ask { rows[i - 1].3 } else { panic!() }; if !on { t.click(&format!("場景 {i}")); } }
     let q = format!("{dir}/q"); let _ = std::fs::create_dir_all(&q); if let Some(Ask::Queue { folder, .. }) = &mut t.m().ask { *folder = q.clone(); }
     t.h.step(); t.click("開始輸出 3 個"); ok!(t, "開始後面板停用", t.a().working(), ""); let s = t.until(300.0, |a| !a.working()); t.h.step(); t.h.step();
     let ls = |q: &str| { let mut v: Vec<String> = std::fs::read_dir(q).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect(); v.sort(); v };
     ok!(t, "三個場景排隊輸出", t.say("完成 3 / 3 個場景") && ls(&q).len() == 3, (s, ls(&q))); t.close_dialog(); t.settle();
     let v = t.a().store.data["folders"][&n]["scenes"][&k].clone(); ok!(t, "沒開過的場景記下這次的設定", v["params"]["tail"] == tail && v["params"]["outro"] == "full" && v["first"].is_string(), &v);
-    let pick = vec![sc[0], sc[2]]; t.m().start_queue(pick, q.clone()); t.until(200.0, |a| a.status.contains("（2/2）")); t.click("取消"); t.until(30.0, |a| !a.working()); t.h.step(); t.h.step();
+    let pick = vec![sc[0], sc[2]]; t.m().start_queue(pick, q.clone(), true); t.until(200.0, |a| a.status.contains("（2/2）")); t.click("取消"); t.until(30.0, |a| !a.working()); t.h.step(); t.h.step();
     ok!(t, "排隊中途取消，保留完成的、不覆蓋、不留暫存檔", t.say("已取消，完成了 1 / 2") && ls(&q).len() == 4 && ls(&q).iter().any(|f| f.contains("(2)")) && !ls(&q).iter().any(|f| f.contains("輸出中")), ls(&q)); t.close_dialog(); t.settle();
+    // 換設定後再排隊：舊的「自己的設定」不能蓋過目前畫面
+    let ff = t.a().ffmpeg.clone().unwrap();
+    let size = |f: &str| { let o = std::process::Command::new(&ff).args(["-hide_banner", "-i", f]).output().unwrap(); String::from_utf8_lossy(&o.stderr).lines().find(|l| l.contains("Video:")).unwrap_or("").to_string() };
+    t.m().s.size = 3840; t.m().s.fps = "60".into(); t.m().p.glow = 0.4; t.m().changed(); t.settle();
+    t.click("多個場景一次輸出…"); t.h.step(); t.h.step();
+    let rows = |t: &T| if let Some(Ask::Queue { rows, .. }) = &t.a().ask { rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>() } else { panic!() };
+    let r = rows(&t); ok!(t, "清單列出目前的規格", r.iter().all(|x| x[1].contains("4K 60 fps") && x[1].contains(&format!("尾巴 {tail} 張")) && x[1].contains("光暈 40%")), &r);
+    ok!(t, "取消勾選時效果用自己的、規格照目前", r[0][0].contains("4K 60 fps") && r[0][0].contains("尾巴 56 張") && r[0][0].contains("沒有光暈"), &r[0]);
+    t.click("全部套用目前畫面的設定"); t.h.step(); let ok = t.say("尾巴 56 張"); ok!(t, "取消勾選會換成自己的設定", ok, ""); t.click("取消"); t.h.step();
+    let q4 = format!("{dir}/q4"); let _ = std::fs::create_dir_all(&q4); let own = t.a().store.scene(t.a().q.as_ref().unwrap(), sc[0]);
+    t.m().start_queue(vec![sc[0], sc[1], sc[2]], q4.clone(), true); let s = t.until(500.0, |a| !a.working()); t.h.step(); t.h.step();
+    let v: Vec<(String, String)> = ls(&q4).iter().map(|f| (f.clone(), size(&format!("{q4}/{f}")))).collect();
+    ok!(t, "三個場景都輸出 4K 60", v.len() == 3 && v.iter().all(|(f, i)| f.contains("4K_60") && i.contains("3840x2160") && i.contains("60 fps")), (s, &v)); t.close_dialog(); t.settle();
+    let same = t.a().store.scene(t.a().q.as_ref().unwrap(), sc[0]) == own; ok!(t, "排隊不會改掉場景自己存的設定", same, "");
+    t.combo(&name(2), &name(0)); t.until(60.0, |a| !a.working()); t.settle(); ok!(t, "換場景時解析度不會變回舊的", t.a().s.size == 3840 && t.a().s.fps == "60" && t.a().p.tail == 56, (&t.a().s.clone(), t.a().p.tail)); t.combo(&name(0), &name(2)); t.settle();
+    t.m().s.size = 1920; t.m().s.fps = "29.97".into(); t.m().changed(); t.settle();
     t.m().start_export(&format!("{q}/c.mp4")); t.until(20.0, |a| a.status.contains('/')); t.m().cancel(); let s = t.until(20.0, |a| !a.working()); t.settle();
     ok!(t, "單支輸出取消", ls(&q).len() == 4, s); ok!(t, "取消後還能操作", t.a().canvas.size.is_some() && t.a().ask.is_none(), "");
     t.bad

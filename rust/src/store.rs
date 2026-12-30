@@ -116,6 +116,25 @@ pub fn saved(v: &Map<String, Value>, now: &Saved) -> Saved {
             full: v.get("photo_full").and_then(|x| x.as_bool()).unwrap_or(now.full) }
 }
 
+/// 排隊輸出時一個場景實際要用的設定。own 是它自己存的，now 是目前畫面的。
+/// 解析度、每秒張數、編碼、畫質一律照目前畫面；張數範圍、天空範圍、裁切位置一律用各場景自己的。
+/// 其他效果（尾巴、光暈、結尾……）在 all 時照目前畫面，否則用自己的。
+pub fn queued(own: &Map<String, Value>, now: &Map<String, Value>, all: bool) -> Map<String, Value> {
+    let mut o = now.clone();
+    for k in ["first", "last", "mask"] { o.shift_remove(k); }
+    let Some(prm) = own.get("params").and_then(|p| p.as_object()) else { return o };
+    if !all {
+        let mut m = own.clone();
+        for k in ["size", "fps", "codec", "crf"] { if let Some(v) = now.get(k) { m.insert(k.into(), v.clone()); } }
+        return m;
+    }
+    for k in ["first", "last", "mask"] { if let Some(v) = own.get(k) { o.insert(k.into(), v.clone()); } }
+    if let Some(p) = o.get_mut("params").and_then(|p| p.as_object_mut()) {
+        for k in ["crop", "cropx", "margin"] { if let Some(v) = prm.get(k) { p.insert(k.into(), v.clone()); } }
+    }
+    o
+}
+
 /// 開頭、結尾、定格的秒數換算成張數。
 pub fn timed(p: &Params, v: &Saved) -> Params {
     let r = rate(&v.fps);

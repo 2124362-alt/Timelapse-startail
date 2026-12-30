@@ -75,7 +75,7 @@ pub enum Out {
 }
 
 enum Kind { Open, Scene(Scene), Planes, Export }
-pub enum Ask { Error(String), Done { text: String, file: Option<String>, dir: Option<String> }, Queue { rows: Vec<(Scene, String, String, bool)>, folder: String }, Quit }
+pub enum Ask { Error(String), Done { text: String, file: Option<String>, dir: Option<String> }, Queue { rows: Vec<(Scene, String, [String; 2], bool)>, folder: String, all: bool }, Quit }
 
 pub struct App {
     post: Post,
@@ -217,20 +217,23 @@ impl App {
         self.stop_play();
         self.later = None;
         let old = std::mem::replace(&mut self.scene, s);
-        if let Some(i) = self.ready.get(&s).cloned() { return self.use_scene(s, i); }
+        if let Some(i) = self.ready.get(&s).cloned() { return self.use_scene(s, i, true); }
         let q = self.q.clone().unwrap();
         let (saved, dir) = (self.store.scene(&q, s), self.dir.clone());
         self.start(Kind::Scene(old), "分離天空與地景", move |t| Ok(Out::Prepared(s, ready_scene(&q, s, &saved, &dir, t)?)));
     }
 
     /// 把介面切到這個場景：套用它自己的天空範圍和設定。
-    fn use_scene(&mut self, s: Scene, info: Info) {
+    /// same = 同一個資料夾裡換場景，解析度、每秒張數、編碼、畫質照現在的，不換成那個場景以前存的。
+    fn use_scene(&mut self, s: Scene, info: Info, same: bool) {
         let q = self.q.clone().unwrap();
         let saved = self.store.scene(&q, s);
         let (a, b, mid) = info.stable;
         let mut p = store::params(&q, s, (a, b), &saved);
         if q.src.0 < 3000 { self.s.size = 1920; }
-        self.s = store::saved(&saved, &self.s);
+        let new = store::saved(&saved, &self.s);
+        let old = std::mem::replace(&mut self.s, new);
+        if same { (self.s.size, self.s.fps, self.s.codec, self.s.crf) = (old.size, old.fps, old.codec, old.crf); }
         self.no_nvenc();
         p.margin = p.margin.round();
         let mut m = vec![];
@@ -362,9 +365,9 @@ impl App {
                 (self.q, self.scenes, self.cached) = (Some(q), scenes, cache::total());
                 self.ready.clear();
                 self.canvas.editing = false;
-                self.use_scene(s, i);
+                self.use_scene(s, i, false);
             }
-            Ok(Out::Prepared(s, i)) => self.use_scene(s, i),
+            Ok(Out::Prepared(s, i)) => self.use_scene(s, i, true),
             Ok(Out::Planes(i)) => { self.ready.insert(self.scene, i.clone()); self.info = Some(i); self.changed(); }
             Ok(Out::Exported(f)) => {
                 self.refresh();
@@ -427,25 +430,36 @@ impl App {
         if self.ffmpeg.is_none() { self.ask = Some(Ask::Error(NO_FFMPEG.into())); return; }
         self.save();
         let q = self.q.clone().unwrap();
+        let now = self.store.scene(&q, self.scene);
         let rows = self.scenes[..self.scenes.len() - 1].iter().enumerate().map(|(i, &s)| {
             let own = self.store.scene(&q, s);
-            let p = store::params(&q, s, s, &own);
-            let sec = (p.end - p.start + 1) as f64 / store::rate(&store::saved(&own, &self.s).fps);
-            (s, format!("場景 {}", i + 1), format!("第 {}–{} 張 · {sec:.1} 秒 · {}", p.start + 1, p.end + 1,
-                if own.contains_key("params") { "自己的設定" } else { "沿用目前的設定" }), sec >= 1.0)
+            let mut long = true;
+            // 直接列出會用的規格，輸出前就看得出對不對
+            let text = [false, true].map(|all| {
+                let st = store::queued(&own, &now, all);
+                let v = store::saved(&st, &self.s);
+                let p = store::timed(&store::params(&q, s, s, &st), &v);
+                let sec = (p.end - p.start + 1 + p.hold) as f64 / store::rate(&v.fps);
+                long = (p.end - p.start + 1) as f64 / store::rate(&v.fps) >= 1.0; // 太短的場景預設不勾，定格的時間不算
+                format!("第 {}–{} 張 · {sec:.1} 秒 · {} {} fps\n{} · {}{}", p.start + 1, p.end + 1, if v.size == 3840 { "4K" } else { "1080p" }, v.fps,
+                    if p.infinite { "尾巴不變淡".into() } else { format!("尾巴 {} 張", p.tail) },
+                    if p.glow > 0.0 { format!("光暈 {:.0}%", p.glow * 100.0) } else { "沒有光暈".into() },
+                    match p.outro.as_str() { "shrink" => " · 結尾收回成星點", "full" => " · 結尾累積成星軌", _ => "" })
+            });
+            (s, format!("場景 {}", i + 1), text, long)
         }).collect();
         let base = std::path::absolute(&q.folder).unwrap_or_default();
-        self.ask = Some(Ask::Queue { rows, folder: base.parent().unwrap_or(&base).to_string_lossy().to_string() });
+        self.ask = Some(Ask::Queue { rows, folder: base.parent().unwrap_or(&base).to_string_lossy().to_string(), all: true });
     }
-    pub fn start_queue(&mut self, picked: Vec<Scene>, folder: String) {
+    /// all = 全部套用目前畫面的設定；否則調整過的場景用自己的效果。
+    pub fn start_queue(&mut self, picked: Vec<Scene>, folder: String, all: bool) {
         let Some(ff) = self.ffmpeg.clone() else { return };
         self.begin_export();
         let q = self.q.clone().unwrap();
-        let mut now = self.store.scene(&q, self.scene);
-        for k in ["first", "last", "mask"] { now.shift_remove(k); }
+        let now = self.store.scene(&q, self.scene);
         let jobs: Vec<(Scene, Json, bool)> = picked.iter().map(|&s| {
             let own = self.store.scene(&q, s);
-            if own.contains_key("params") { (s, own, false) } else { (s, now.clone(), true) }
+            (s, store::queued(&own, &now, all), !own.contains_key("params"))
         }).collect();
         let (ready, scenes, dir, base) = (self.ready.clone(), self.scenes.clone(), self.dir.clone(), self.s.clone());
         self.start(Kind::Export, "輸出影片", move |t| {
@@ -843,12 +857,15 @@ impl App {
                         }
                     });
                 }
-                Ask::Queue { rows, folder } => {
+                Ask::Queue { rows, folder, all } => {
                     ui.label(RichText::new("勾選要輸出的場景，會依序自動跑完").heading());
                     ScrollArea::vertical().max_height(320.0).show(ui, |ui| for (_, n, t, on) in rows.iter_mut() {
-                        ui.horizontal(|ui| { check(ui, on, n); ui.label(RichText::new(t.as_str()).small().color(SOFT)); });
+                        ui.horizontal(|ui| { check(ui, on, n); ui.label(RichText::new(t[*all as usize].as_str()).small().color(SOFT)); });
+                        ui.add_space(4.0);
                     });
-                    hint(ui, "調整過的場景用自己的設定；還沒開過的場景沿用目前畫面上的設定，天空範圍會自動判斷。");
+                    check(ui, all, "全部套用目前畫面的設定");
+                    hint(ui, if *all { "張數範圍、天空範圍和裁切位置，仍用各場景自己的。" }
+                             else { "調整過的場景用自己的尾巴、光暈和結尾；解析度、每秒張數、編碼和畫質照目前畫面。" });
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("更改資料夾").clicked() {
@@ -862,7 +879,7 @@ impl App {
                         ui.scope(|ui| {
                             ui.set_width(150.0);
                             ui.add_enabled_ui(n > 0, |ui| if primary(ui, &if n > 0 { format!("開始輸出 {n} 個") } else { "開始輸出".into() }) {
-                                go = Some((rows.iter().filter(|r| r.3).map(|r| r.0).collect::<Vec<_>>(), folder.clone()));
+                                go = Some((rows.iter().filter(|r| r.3).map(|r| r.0).collect::<Vec<_>>(), folder.clone(), *all));
                             });
                         });
                         close = ui.button("取消").clicked();
@@ -870,7 +887,7 @@ impl App {
                 }
             }
         });
-        if let Some((s, f)) = go { self.start_queue(s, f); } else if !close && self.ask.is_none() { self.ask = Some(a); }
+        if let Some((s, f, all)) = go { self.start_queue(s, f, all); } else if !close && self.ask.is_none() { self.ask = Some(a); }
     }
 }
 
