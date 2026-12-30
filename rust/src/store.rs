@@ -10,7 +10,8 @@ pub struct Store { path: PathBuf, pub data: Map<String, Value> }
 
 /// 一個場景存下來的設定；Params 以外的部分用秒數。
 #[derive(Clone, Debug, PartialEq)]
-pub struct Saved { pub intro: f64, pub outro: f64, pub hold: f64, pub size: usize, pub fps: String, pub codec: String, pub crf: i32 }
+pub struct Saved { pub intro: f64, pub outro: f64, pub hold: f64, pub size: usize, pub fps: String, pub codec: String, pub crf: i32,
+                   pub full: bool } // 照片用原始解析度
 
 pub type Scene = (usize, usize);
 
@@ -111,7 +112,8 @@ pub fn saved(v: &Map<String, Value>, now: &Saved) -> Saved {
     let f = |k: &str, d: f64| v.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
     let t = |k: &str, d: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or(d).to_string();
     Saved { intro: f("intro", 0.0), outro: f("outro_sec", 3.0), hold: f("hold_sec", 1.0), size: f("size", now.size as f64) as usize,
-            fps: t("fps", &now.fps), codec: t("codec", &now.codec), crf: f("crf", now.crf as f64) as i32 }
+            fps: t("fps", &now.fps), codec: t("codec", &now.codec), crf: f("crf", now.crf as f64) as i32,
+            full: v.get("photo_full").and_then(|x| x.as_bool()).unwrap_or(now.full) }
 }
 
 /// 開頭、結尾、定格的秒數換算成張數。
@@ -135,6 +137,6 @@ pub fn pack(q: &Sequence, p: &Params, s: &Saved, mut old: Map<String, Value>) ->
     for k in ["scene", "scenes"] { old.shift_remove(k); }
     for (k, v) in [("params", prm), ("intro", json!(s.intro)), ("outro_sec", json!(s.outro)), ("hold_sec", json!(s.hold)),
                    ("first", json!(q.name(p.start))), ("last", json!(q.name(p.end))), ("size", json!(s.size)), ("fps", json!(s.fps)),
-                   ("codec", json!(s.codec)), ("crf", json!(s.crf))] { old.insert(k.into(), v); }
+                   ("codec", json!(s.codec)), ("crf", json!(s.crf)), ("photo_full", json!(s.full))] { old.insert(k.into(), v); }
     old
 }

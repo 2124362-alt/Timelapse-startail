@@ -1,7 +1,7 @@
 //! 彗星尾巴：每個位置取「目前為止最亮的星光」，舊星光逐張變淡。
 use crate::img::*;
 use crate::movers::Lanes;
-use crate::photo::{Geometry, PREVIEW};
+use crate::photo::{self, lanczos, Geometry, PREVIEW};
 use crate::seq::Sequence;
 use crate::sky::SkyMask;
 use crate::{Ctl, Res};
@@ -66,6 +66,8 @@ impl Params {
         } else { (1.0 - u).powi(2) / self.tail as f64 };
         (0..self.end - self.start + 2).map(|a| 10f32.powf(-(a as f32) * rate as f32)).collect()
     }
+    /// 整段疊成一張照片時用的設定：從第一張一直累積到最後一張。
+    pub fn stacked(&self) -> Params { Params { infinite: true, intro: 0, outro: "none".into(), outro_len: 0, hold: 0, ..self.clone() } }
     pub fn warmup(&self) -> usize { if self.infinite { 1 << 40 } else { 2 * self.tail } }
 }
 
@@ -82,6 +84,20 @@ pub fn out_size(src: (usize, usize), p: &Params, size: usize) -> (usize, usize) 
     if p.aspect == "9:16" { return (even(size as f64 * 9.0 / 32.0), size); }
     let g = Geometry::new(src, &p.aspect, p.crop, p.cropx);
     (size, even((g.gh * size) as f64 / g.gw as f64 / 2.0))
+}
+
+/// 用原照片的像素輸出時，從照片切出的範圍（x, y, 寬, 高），以及它比構圖低了多少。
+fn full_box(src: (usize, usize), p: &Params) -> ([usize; 4], f64) {
+    let b = Geometry::new(src, &p.aspect, p.crop, p.cropx).bx;
+    let (x, w) = (b[0].round() as usize, (b[2] - b[0]).round() as usize);
+    // 原始比例：格網除不盡的那一兩列也留著，尺寸才和原照片相同
+    let (y, h) = if p.aspect == "orig" { (0, src.1) } else { (b[1].round() as usize, (b[3] - b[1]).round() as usize) };
+    ([x, y, w.min(src.0 - x), h.min(src.1 - y)], y as f64 - b[1])
+}
+
+/// 存成照片的尺寸。
+pub fn photo_size(src: (usize, usize), p: &Params, full: bool) -> (usize, usize) {
+    if full { let b = full_box(src, p).0; (b[2], b[3]) } else { Geometry::new(src, &p.aspect, p.crop, p.cropx).size(work_scale(src, p)) }
 }
 
 /// 天空去閃：每張一片很平滑的亮度增益。
@@ -148,11 +164,13 @@ pub struct Comet {
     n8: F,
     far: Vec<u32>,
     pub(crate) bands: Vec<(usize, usize)>,
+    find: Option<Box<Comet>>, // 原始解析度：星光、底色都用這個 4K 的來找
+    cut: ([usize; 4], f64),
 }
 
 /// 逐張累積的狀態。
 #[derive(Clone)]
-pub struct Trail { pub(crate) e: Vec<f32>, pub(crate) a: Vec<u16>, pub(crate) f: Vec<u8>, pub(crate) l: Vec<f32>, old: Option<(B, F)> }
+pub struct Trail { pub(crate) e: Vec<f32>, pub(crate) a: Vec<u16>, pub(crate) f: Vec<u8>, pub(crate) l: Vec<f32>, old: Option<(B, F)>, keep: Option<(usize, Option<(B, F)>)> }
 
 impl Comet {
     pub fn new(q: &Arc<Sequence>, p: &Params, mask: &SkyMask, planes: Option<Arc<Lanes>>, s: usize, ctl: Ctl) -> Res<Self> {
@@ -177,7 +195,29 @@ impl Comet {
         let nb = if s >= 8 { 16 } else { 4 };
         let step = yb.div_ceil(nb);
         let bands = (0..yb).step_by(step).map(|y| (y, (y + step).min(yb))).collect();
-        Ok(Comet { q: q.clone(), p: p.clone(), planes, g, s, w, h, gains, soft, m, yb, n8: n.map(|v| v.max(0.02)), m8, far, bands })
+        Ok(Comet { q: q.clone(), p: p.clone(), planes, g, s, w, h, gains, soft, m, yb, n8: n.map(|v| v.max(0.02)), m8, far, bands, find: None, cut: Default::default() })
+    }
+
+    /// 直接用原照片的像素，不縮放。哪裡是星光由 4K 的畫面決定，抓到的星才會和預覽、影片一致。
+    pub fn full(q: &Arc<Sequence>, p: &Params, mask: &SkyMask, planes: Option<Arc<Lanes>>, ctl: Ctl) -> Res<Self> {
+        let c = Comet::new(q, p, mask, planes.clone(), work_scale(q.src, p), ctl)?;
+        let cut = full_box(q.src, p);
+        let ([_, _, w, h], oy) = cut;
+        let d = c.g.cut(&mask.sdf, 1).map(|v| (v as f64 * c.g.z) as f32);
+        let mut up = Up::shifted(&d, w, oy, false);
+        let (mut m, mut r) = (F { w, h, c: 1, d: Vec::with_capacity(w * h) }, vec![]);
+        for y in 0..h {
+            up.row(y, &mut r);
+            m.d.extend(r.iter().map(|v| ((v * 2.0 - p.margin as f32) / 6.0).clamp(0.0, 1.0)));
+        }
+        let yb = (0..h).rev().find(|&y| m.row(y).iter().any(|&v| v > 0.0)).ok_or("天空範圍是空的，請塗出天空。")? + 1;
+        m.d.truncate(yb * w);
+        m.h = yb;
+        let step = yb.div_ceil(16);
+        let bands = (0..yb).step_by(step).map(|y| (y, (y + step).min(yb))).collect();
+        let none = || F::new(1, 1, 1);
+        Ok(Comet { q: q.clone(), p: p.clone(), planes, g: c.g.clone(), s: c.s, w, h, gains: None, soft: none(), m, yb, n8: none(), m8: none(), far: vec![], bands,
+                   find: Some(Box::new(c)), cut })
     }
 
     pub(crate) fn lane(&self, i: usize) -> Option<B> { self.lane_at(i, self.w, self.h) }
@@ -243,19 +283,62 @@ impl Comet {
     }
 
     pub fn load(&self, i: usize) -> Res<Item> {
-        let mut f = self.g.load(&self.q.files[i], self.s)?;
-        let w3 = self.w * 3;
+        if let Some(c) = &self.find { return self.load_full(c, i); }
+        Ok(self.detect(i, self.g.load(&self.q.files[i], self.s)?, None).0)
+    }
+
+    /// 原始解析度的一張：星光的位置來自 c（4K），亮度取原照片的像素。
+    fn load_full(&self, c: &Comet, i: usize) -> Res<Item> {
+        let mut im = photo::open(&self.q.files[i], None)?;
+        let src = self.q.src;
+        if (im.w, im.h) != src { im = lanczos(&im, src.0, src.1, [0.0, 0.0, im.w as f32, im.h as f32]); }
+        let mut wt = F::new(c.w, c.yb, 1);
+        let (it, fl) = c.detect(i, lanczos(&im, c.w, c.h, c.g.bx.map(|v| v as f32)), Some(&mut wt));
+        let ([x, y, w, h], oy) = self.cut;
+        let mut f = if (w, h) == src { im } else { im.cut(x, y, w, h) };
+        c.level(i, &mut f);
+        let lane = self.lane(i);
+        let (Some(b), Some(fl)) = (it.b, fl) else { return Ok(Item { f, b: None, ex: None, lane, light: None }) };
+        if it.ex.is_none() { return Ok(Item { f, b: Some(b), ex: None, lane, light: None }); }
+        let (mut uf, mut uw) = (Up::new(&fl, w, false), Up::shifted(&wt, w, oy, false));
+        let (mut rf, mut rw) = (vec![], vec![]);
+        let ex = self.bands.iter().map(|&(y0, y1)| {
+            let (mut idx, mut val) = (vec![], vec![]);
+            for y in y0..y1 {
+                uw.row(y, &mut rw);
+                if rw.iter().all(|&k| k == 0.0) { continue; }
+                uf.row(y, &mut rf);
+                for (x, ((p, b), (&k, &m))) in f.row(y).chunks_exact(3).zip(rf.chunks_exact(3)).zip(rw.iter().zip(self.m.row(y))).enumerate() {
+                    if k == 0.0 || m == 0.0 { continue; }
+                    let v: [f32; 3] = std::array::from_fn(|c| (p[c] as f32 - b[c]).max(0.0) * k);
+                    if v != [0.0; 3] { idx.push(((y - y0) * w + x) as u32); val.push(v); }
+                }
+            }
+            (idx, val)
+        }).collect();
+        Ok(Item { f, b: Some(b), ex: Some(ex), lane, light: it.light })
+    }
+
+    /// 天空去閃。
+    fn level(&self, i: usize, f: &mut B) {
+        let w3 = f.w * 3;
         if let Some(gs) = &self.gains {
             let u = self.gain_map(&gs[i - self.p.start]);
-            let mut up = Up::new(&u, self.w, false);
+            let mut up = Up::new(&u, f.w, false);
             let mut r = vec![];
             for (y, o) in f.d.chunks_exact_mut(w3).enumerate() {
                 up.row(y, &mut r);
                 for (v, &k) in o.iter_mut().zip(&r) { *v = to_u8((*v as f32 * k).abs()); }
             }
         }
+    }
+
+    /// 找出一張裡的星光；keep 有給時，把每個像素算多少星光（0–1）也留下來。另外回傳偵測用的底。
+    fn detect(&self, i: usize, mut f: B, mut keep: Option<&mut F>) -> (Item, Option<F>) {
+        let w3 = self.w * 3;
+        self.level(i, &mut f);
         let lane = self.lane(i);
-        if i < self.p.begin() && lane.is_none() && !self.next_lane(i) { return Ok(Item { f, b: None, ex: None, lane: None, light: None }); }
+        if i < self.p.begin() && lane.is_none() && !self.next_lane(i) { return (Item { f, b: None, ex: None, lane: None, light: None }, None); }
         let (b, fl, rough) = self.background(&f);
         let mut ex = vec![];
         let (mut uf, mut ur) = (Up::new(&fl, self.w, false), Up::new(&rough, self.w, false));
@@ -272,6 +355,7 @@ impl Comet {
                     *o = ((d(0) * LUM[0] + d(1) * LUM[1] + d(2) * LUM[2] - (self.p.threshold + r)) / 7.0).clamp(0.0, 1.0) * m;
                 }
                 if let Some(l) = &lane { for (o, &v) in wt.iter_mut().zip(l.row(y)) { if v > 40 { *o = 0.0; } } }
+                if let Some(k) = &mut keep { k.d[y * self.w..][..self.w].copy_from_slice(&wt); }
                 for (x, &k) in wt.iter().enumerate() {
                     if k != 0.0 {
                         idx.push(((y - y0) * self.w + x) as u32);
@@ -285,7 +369,7 @@ impl Comet {
         let light = (on && self.p.glow > 0.0).then(|| self.light(self.bands.iter().zip(&ex).flat_map(|(&(y0, _), (idx, val))| {
             idx.iter().zip(val).map(move |(&q, &v)| (q as usize % self.w, y0 + q as usize / self.w, v))
         })));
-        Ok(Item { f, b: Some(b), ex: on.then_some(ex), lane, light })
+        (Item { f, b: Some(b), ex: on.then_some(ex), lane, light }, Some(fl))
     }
 
     pub fn trail(&self) -> Trail {
@@ -293,7 +377,7 @@ impl Comet {
         let on = self.p.outro != "none" && self.p.outro_len > 0;
         let full = on && self.p.outro == "full" && !self.p.infinite;
         Trail { e: vec![0.0; n * 3], a: vec![0; if on { n } else { 0 }], f: vec![0; if full { n * 3 } else { 0 }],
-                l: vec![0.0; if self.p.glow > 0.0 { self.g.gw * self.g.gh * LIGHT * LIGHT * 3 } else { 0 }], old: None }
+                l: vec![0.0; if self.p.glow > 0.0 { self.g.gw * self.g.gh * LIGHT * LIGHT * 3 } else { 0 }], old: None, keep: None }
     }
 
     /// 一張照片的星光，縮到光暈用的小畫面（光暈很柔和，960 px 寬就夠）。各張獨立，可以平行算。
@@ -350,6 +434,19 @@ impl Comet {
         let Item { mut f, b, ex, lane, light } = it;
         if let (Some(l), Some(b)) = (&lane, &b) { self.patch(&mut f, l, b, tr.old.as_ref()); }
         tr.old = if self.next_lane(i) { b.clone().map(|b| (f.clone(), b)) } else { None };
+        if let Some((_, o)) = tr.keep.as_mut().filter(|k| k.0 == i) {
+            let (mut f, k) = (f.clone(), self.p.power(i));
+            // 星軌調暗時，這張自己的星點也要一起調暗，不然會在星軌中間留下一顆顆亮點
+            if let (Some(ex), true) = (&ex, k < 1.0) {
+                for (&(y0, _), (idx, val)) in self.bands.iter().zip(ex) {
+                    for (&q, v) in idx.iter().zip(val) {
+                        let p = &mut f.d[(y0 * self.w + q as usize) * 3..][..3];
+                        for c in 0..3 { p[c] = (p[c] as f32 - v[c] * (1.0 - k) + 0.5) as u8; }
+                    }
+                }
+            }
+            *o = b.clone().map(|b| (f, b));
+        }
         let Some(ex) = ex else { return want.then_some(f) };
         let b = b.unwrap();
         let (w, p) = (self.w, &self.p);
@@ -417,9 +514,23 @@ impl Comet {
         });
     }
 
+    /// 把累積好的星光疊到一張照片上（f 是照片，b 是它沒有星星的底色）。i 決定光暈的亮度。
+    fn lay(&self, f: &mut B, b: &F, tr: &Trail, i: usize) {
+        let (w, k) = (self.w, self.p.power(i));
+        let step = self.bands[0].1 * w * 3;
+        f.d[..self.yb * w * 3].par_chunks_mut(step).zip(tr.e.par_chunks(step)).enumerate().for_each(|(n, (f, e))| {
+            blend(f, b, &e.iter().map(|v| v * k).collect::<Vec<_>>(), w, self.bands[n].0, true);
+        });
+        let z = self.p.shine(i);
+        if z > 0.0 && !tr.l.is_empty() { self.shed(f, &self.halo(&tr.l, z)); }
+    }
+
     /// 依序處理 first..=last；workers 條執行緒同時讀照片。
-    pub fn run(&self, first: usize, last: usize, workers: usize, want: impl Fn(usize) -> bool, ctl: Ctl, mut each: impl FnMut(usize, B) -> Res<()>) -> Res<()> {
-        let mut tr = self.trail();
+    pub fn run(&self, first: usize, last: usize, workers: usize, want: impl Fn(usize) -> bool, ctl: Ctl, each: impl FnMut(usize, B) -> Res<()>) -> Res<()> {
+        self.pass(&mut self.trail(), first, last, workers, want, ctl, each)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn pass(&self, tr: &mut Trail, first: usize, last: usize, workers: usize, want: impl Fn(usize) -> bool, ctl: Ctl, mut each: impl FnMut(usize, B) -> Res<()>) -> Res<()> {
         let next = Arc::new(std::sync::atomic::AtomicUsize::new(first));
         std::thread::scope(|sc| {
             // 每張一個信箱；workers + 1 張以內才開工，記憶體有上限
@@ -441,7 +552,7 @@ impl Comet {
                 let i = first + k;
                 ctl.check().inspect_err(|_| next.store(usize::MAX / 2, std::sync::atomic::Ordering::SeqCst))?;
                 let it = rx.recv().map_err(|_| "讀取執行緒中斷".to_string())??;
-                if let Some(o) = self.step(i, it, &mut tr, want(i)) { each(i, o)?; }
+                if let Some(o) = self.step(i, it, tr, want(i)) { each(i, o)?; }
                 (ctl.tell)(k + 1, last - first + 1);
                 let _ = go.try_send(());
             }
@@ -517,4 +628,14 @@ pub fn still(c: &Comet, i: usize, workers: usize, ctl: Ctl) -> Res<B> {
     let mut out = None;
     c.run(first, i, workers, |j| j == i, ctl, |_, o| { out = Some(o); Ok(()) })?;
     out.ok_or("沒有畫面".into())
+}
+
+/// 整段疊成一張：start..=end 的星光全部加在第 base 張上，地景和天空底色都是那一張。c 要用 Params::stacked()。
+pub fn stack(c: &Comet, base: usize, workers: usize, ctl: Ctl) -> Res<B> {
+    let mut tr = c.trail();
+    tr.keep = Some((base, None));
+    c.pass(&mut tr, c.p.start, c.p.end, workers, |_| false, ctl, |_, _| Ok(()))?;
+    let (mut f, b) = tr.keep.take().and_then(|k| k.1).ok_or("沒有畫面")?;
+    c.lay(&mut f, &b, &tr, c.p.end);
+    Ok(f)
 }

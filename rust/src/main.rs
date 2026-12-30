@@ -1,5 +1,5 @@
 //! 命令列。comet <工作.json>：讀設定、分析照片、輸出畫面或影片，並印出每一步花的時間。
-use comet_engine::comet::{still, work_scale, Comet, Params};
+use comet_engine::comet::{stack, still, work_scale, Comet, Params};
 use comet_engine::img::*;
 use comet_engine::movers::Lanes;
 use comet_engine::seq::Sequence;
@@ -25,6 +25,8 @@ struct Job {
     params: Option<Params>,
     scale: Option<usize>,
     stills: Vec<usize>,         // 各自獨立計算的單張
+    full: bool,                 // 用原照片的解析度
+    stack: Option<usize>,       // 整段疊成一張，地景用這一張
     frames: Vec<usize>,         // 從起點連續跑，只留這幾張
     video: String,
     size: usize,
@@ -95,7 +97,13 @@ fn work() -> Res<()> {
     let s = j.scale.unwrap_or(work_scale(q.src, p));
     let n = j.workers.unwrap_or(6);
     t0(&mut lap);
-    let c = Comet::new(&q, p, &mask, planes.map(Arc::new), s, Ctl::none())?;
+    let planes = planes.map(Arc::new);
+    let make = |p: &Params| if j.full { Comet::full(&q, p, &mask, planes.clone(), Ctl::none()) } else { Comet::new(&q, p, &mask, planes.clone(), s, Ctl::none()) };
+    if let Some(i) = j.stack {
+        save(&stack(&make(&p.stacked())?, i, n, Ctl::none())?, &dump("stack"))?;
+        lap("stack");
+    }
+    let c = make(p)?;
     lap("setup");
     for &i in &j.stills { save(&still(&c, i, n, Ctl::none())?, &dump(&format!("still_{i}")))?; }
     if !j.stills.is_empty() { lap("stills"); }

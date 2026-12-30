@@ -21,6 +21,8 @@ cargo build --release
  "video": "D:/輸出.mp4", "size": 3840, "fps": "29.97", "codec": "libx264", "crf": 16, "ffmpeg": "D:/ffmpeg.exe"}
 ```
 
+存照片用 `stills`（單張）或 `stack`（整段疊到這一張上），`"full": true` 是原照片的解析度，結果存成 `dump` 資料夾裡的 .npy。
+
 ## 模組
 
 | 檔案 | 內容 |

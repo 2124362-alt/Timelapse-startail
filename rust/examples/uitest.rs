@@ -1,4 +1,5 @@
 //! 自動操作介面：uitest a|b 工作資料夾 照片資料夾
+use comet_engine::comet::photo_size;
 use comet_engine::gui::*;
 use egui::accesskit::Role;
 use egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
@@ -144,7 +145,24 @@ fn a(dir: &str, folder: &str) -> usize {
     t.m().start_export(&out); let s = t.until(200.0, |a| !a.working()); t.h.step(); t.h.step();
     ok!(t, "輸出影片", t.say("完成：a.mp4") && std::path::Path::new(&out).exists(), s);
     t.click("開啟資料夾"); ok!(t, "開啟資料夾", t.a().opened.len() == 1 && t.a().ask.is_none(), t.a().opened.clone()); t.settle();
-    for x in ["jpg", "png", "tif"] { let f = format!("{dir}/s.{x}"); t.m().start_still(&f); t.until(100.0, |a| !a.working()); t.h.step(); t.h.step(); let ok = t.say(&format!("完成：s.{x}")); ok!(t, "存成圖片", ok, x); t.close_dialog(); t.settle(); }
+    // 照片
+    let src = t.a().q.as_ref().unwrap().src;
+    let (big, small) = (photo_size(src, &t.a().p, true), photo_size(src, &t.a().p, false));
+    let label = |n: &str, s: (usize, usize)| format!("{n}（{}×{}）", s.0, s.1);
+    let n4 = if src.0 < 3000 { "1080p" } else { "4K" };
+    ok!(t, "照片預設用原始解析度", t.a().s.full && t.has(&label("原始", big)), (src, big, small));
+    let name = t.a().photo_name(true); ok!(t, "星軌照片的建議檔名", name.ends_with("星軌_累積星軌_直式_照片.jpg"), &name);
+    for (x, all, full) in [("jpg", false, true), ("jpg", true, true), ("png", false, false), ("tif", true, false)] {
+        if t.a().s.full != full { t.combo(&label("原始", big), &label(n4, small)); }
+        let f = format!("{dir}/s{}{}.{x}", all as u8, full as u8);
+        if all { t.m().start_stack(&f) } else { t.m().start_still(&f) }
+        let s = t.until(200.0, |a| !a.working()); t.h.step(); t.h.step();
+        let ok = t.say(&format!("完成：s{}{}.{x}", all as u8, full as u8)) && comet_engine::photo::size(&f).ok() == Some(if full { big } else { small });
+        ok!(t, "存成照片", ok, (x, all, full, s, comet_engine::photo::size(&f))); t.close_dialog(); t.settle();
+    }
+    t.m().start_stack(&format!("{dir}/no.jpg")); t.until(60.0, |a| a.status.contains("疊星軌") && a.status.contains('/')); t.click("取消"); let s = t.until(30.0, |a| !a.working()); t.settle();
+    ok!(t, "疊星軌中途取消", !std::path::Path::new(&format!("{dir}/no.jpg")).exists() && t.a().ask.is_none(), s);
+    let at = t.a().t; t.m().seek(0); t.settle(); t.click("整段疊成一張星軌照片"); t.h.step(); t.h.step(); let ok = t.say("這張不在輸出範圍內"); ok!(t, "範圍外的照片會提醒", ok, ""); t.close_dialog(); t.m().seek(at); t.settle();
     let (p, s, m) = (t.a().p.clone(), t.a().s.clone(), t.a().canvas.mask.clone().unwrap());
     t.m().save(); let mut bad = t.bad; drop(t);
     // 重開

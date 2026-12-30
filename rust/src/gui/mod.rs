@@ -3,7 +3,7 @@ pub mod canvas;
 pub mod look;
 pub mod worker;
 
-use crate::comet::{out_size, still, work_scale, Comet, Params};
+use crate::comet::{out_size, photo_size, stack, still, work_scale, Comet, Params};
 use crate::img::B;
 use crate::movers::Lanes;
 use crate::photo::Geometry;
@@ -25,6 +25,7 @@ pub const NAME: &str = "彗星星軌";
 const EMPTY: &str = "把縮時照片的資料夾拖進來，或按右上角「選擇資料夾」";
 const NO_FFMPEG: &str = "找不到 ffmpeg.exe，沒辦法輸出影片。請把 ffmpeg.exe 放在程式旁邊。";
 const WORKERS: usize = 6;
+const FULL_WORKERS: usize = 4; // 原始解析度一張就要 100 多 MB
 
 pub fn duration(s: f64) -> String {
     let s = (s + 0.5) as u64;
@@ -168,7 +169,7 @@ impl App {
         }
         App { preview: PreviewThread::new(post.clone()), post, rx, store: Store::new(dir), dir: dir.into(), q: None, scenes: vec![], scene: (0, 0), info: None,
               ready: HashMap::new(), p: Params::default(), t: 0, source: false, playing: false, canvas: Canvas::new(EMPTY),
-              s: Saved { intro: 0.0, outro: 3.0, hold: 1.0, size: 3840, fps: "29.97".into(), codec: "libx264".into(), crf: 16 },
+              s: Saved { intro: 0.0, outro: 3.0, hold: 1.0, size: 3840, fps: "29.97".into(), codec: "libx264".into(), crf: 16, full: true },
               task: None, ask: None, status: String::new(), busy: None, later: None, saver: None, notice: String::new(), nvenc: None,
               cached: cache::total(), ffmpeg, quit: false, shown: 0, last_shown: None, headless: false, opened: vec![] }
     }
@@ -401,14 +402,24 @@ impl App {
         let out = if out.to_lowercase().ends_with(".mp4") { out.to_string() } else { format!("{out}.mp4") };
         self.start(Kind::Export, "輸出影片", move |t| { render(&q, s, i, &p, &v, &ff, &out, t)?; Ok(Out::Exported(out)) });
     }
-    pub fn start_still(&mut self, out: &str) {
+    /// 把目前這張存成照片。
+    pub fn start_still(&mut self, out: &str) { self.start_photo(out, false); }
+    /// 整段疊成一張星軌照片，地景用目前這張。
+    pub fn start_stack(&mut self, out: &str) { self.start_photo(out, true); }
+    fn start_photo(&mut self, out: &str, all: bool) {
         self.begin_export();
-        let (q, s, mut i, p, n) = (self.q.clone().unwrap(), self.scene, self.info.clone().unwrap(), self.p.clone(), self.t);
+        let (q, s, mut i, p, n) = (self.q.clone().unwrap(), self.scene, self.info.clone().unwrap(), if all { self.p.stacked() } else { self.p.clone() }, self.t);
+        let full = self.s.full;
         let out = if Path::new(out).extension().is_none() { format!("{out}.jpg") } else { out.to_string() };
-        self.start(Kind::Export, "製作圖片", move |t| {
+        self.start(Kind::Export, "製作照片", move |t| {
             if p.clean { i.find(&q, s, t)?; }
-            let a = t.stage("製作圖片", false, |k| still(&Comet::new(&q, &p, &i.mask, i.planes.clone(), work_scale(q.src, &p), k)?, n, WORKERS, k))?;
-            save_still(&a, &out)?;
+            let c = t.stage("準備照片", false, |k| {
+                if full { Comet::full(&q, &p, &i.mask, i.planes.clone(), k) } else { Comet::new(&q, &p, &i.mask, i.planes.clone(), work_scale(q.src, &p), k) }
+            })?;
+            let w = if full { FULL_WORKERS } else { WORKERS };
+            let a = if all { t.stage("疊星軌", true, |k| stack(&c, n, w, k))? } else { t.stage("製作照片", true, |k| still(&c, n, w, k))? };
+            drop(c);
+            t.stage("儲存照片", false, |_| save_still(&a, &out))?;
             Ok(Out::Exported(out))
         });
     }
@@ -744,15 +755,19 @@ impl App {
                 if let Some(f) = f { self.start_export(&f.to_string_lossy()); }
             }
             if self.scenes.len() > 1 && !self.working() && button(ui, "多個場景一次輸出…", false) { self.queue(); }
-            if !self.working() && button(ui, "把目前這張存成圖片", false) {
-                if self.t < self.p.start || self.t > self.p.end { self.ask = Some(Ask::Error("這張不在輸出範圍內，請先選範圍內的照片。".into())); return; }
-                let q = self.q.clone().unwrap();
-                let stem = Path::new(&q.name(self.t)).file_stem().unwrap_or_default().to_string_lossy().to_string();
-                let n = PathBuf::from(out_path(&q, &self.scenes, self.scene, &self.p, &format!("_{stem}.jpg"), None));
-                let f = dialog(frame).set_title("存成圖片").add_filter("JPEG", &["jpg"]).add_filter("PNG", &["png"]).add_filter("TIFF", &["tif"])
-                    .set_directory(n.parent().unwrap()).set_file_name(n.file_name().unwrap().to_string_lossy()).save_file();
-                if let Some(f) = f { self.start_still(&f.to_string_lossy()); }
-            }
+        });
+        card(ui, on, "存成照片", |ui| {
+            let Some(q) = self.q.clone() else { return };
+            let name = |full: bool, t: &str| { let (w, h) = photo_size(q.src, &self.p, full); format!("{t}（{w}×{h}）") };
+            let (big, small) = (name(true, "原始"), name(false, if q.src.0 < 3000 { "1080p" } else { "4K" }));
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(vec2(64.0, 28.0), Layout::left_to_right(Align::Center), |ui| { ui.set_min_width(64.0); ui.label("照片大小"); });
+                if combo(ui, "photo", &mut self.s.full, &[(big.as_str(), true, true), (small.as_str(), false, true)]) { self.saver = Some(Instant::now()); }
+            });
+            let all = !self.working() && button(ui, "整段疊成一張星軌照片", false);
+            hint(ui, "把範圍內每一張的星光疊成完整星軌。地景用目前畫面這張，先把時間軸拉到喜歡的那張再按。");
+            let one = !self.working() && button(ui, "把目前這張存成照片", false);
+            if all || one { self.ask_photo(all, frame); }
         });
         if self.cached > 0 {
             ui.horizontal(|ui| {
@@ -763,6 +778,21 @@ impl App {
         }
         ui.add_space(12.0);
         if ch && !self.working() { self.changed(); }
+    }
+
+    /// 建議的照片檔名。
+    pub fn photo_name(&self, all: bool) -> String {
+        let q = self.q.as_ref().unwrap();
+        if all { return out_path(q, &self.scenes, self.scene, &self.p.stacked(), "_照片.jpg", None); }
+        let stem = Path::new(&q.name(self.t)).file_stem().unwrap_or_default().to_string_lossy().to_string();
+        out_path(q, &self.scenes, self.scene, &self.p, &format!("_{stem}.jpg"), None)
+    }
+    fn ask_photo(&mut self, all: bool, frame: Option<&eframe::Frame>) {
+        if self.t < self.p.start || self.t > self.p.end { self.ask = Some(Ask::Error("這張不在輸出範圍內，請先選範圍內的照片。".into())); return; }
+        let n = PathBuf::from(self.photo_name(all));
+        let f = dialog(frame).set_title("存成照片").add_filter("JPEG", &["jpg"]).add_filter("PNG", &["png"]).add_filter("TIFF", &["tif"])
+            .set_directory(n.parent().unwrap()).set_file_name(n.file_name().unwrap().to_string_lossy()).save_file();
+        if let Some(f) = f { let f = f.to_string_lossy(); if all { self.start_stack(&f) } else { self.start_still(&f) } }
     }
 
     /// 輸出尺寸、張數、秒數的說明。

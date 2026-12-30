@@ -235,11 +235,12 @@ pub fn nearest<T: Px>(a: &Img<T>, w: usize, h: usize) -> Img<T> {
     o
 }
 
-/// 小格網放大整數倍，一次取一列（線性或三次），4K 不必整張展開。
+/// 小格網放大，一次取一列（線性或三次），4K 不必整張展開。
 pub struct Up<'a> {
     a: &'a F,
     w: usize,
-    k: usize,
+    k: f64,
+    oy: f64,
     tap: Vec<([usize; 4], [f32; 4])>,
     rows: Vec<(usize, Vec<f32>)>,
     cubic: bool,
@@ -256,16 +257,18 @@ fn weights(t: f32, cubic: bool) -> [f32; 4] {
     [w0, w1, w2, 1.0 - w0 - w1 - w2]
 }
 
-fn taps(x: usize, k: f64, n: usize, cubic: bool) -> ([usize; 4], [f32; 4]) {
-    let f = ((x as f64 + 0.5) * k - 0.5) as f32;
+fn taps(x: f64, k: f64, n: usize, cubic: bool) -> ([usize; 4], [f32; 4]) {
+    let f = ((x + 0.5) * k - 0.5) as f32;
     let i = f.floor();
     (std::array::from_fn(|j| (i as i64 - 1 + j as i64).clamp(0, n as i64 - 1) as usize), weights(f - i, cubic))
 }
 
 impl<'a> Up<'a> {
-    pub fn new(a: &'a F, w: usize, cubic: bool) -> Self {
-        let k = w / a.w;
-        Up { a, w, k, tap: (0..w).map(|x| taps(x, 1.0 / k as f64, a.w, cubic)).collect(), rows: vec![], cubic }
+    pub fn new(a: &'a F, w: usize, cubic: bool) -> Self { Up::shifted(a, w, 0.0, cubic) }
+    /// 第 0 列對到小格網往下 oy（放大後的像素）的位置。
+    pub fn shifted(a: &'a F, w: usize, oy: f64, cubic: bool) -> Self {
+        let k = a.w as f64 / w as f64;
+        Up { a, w, k, oy, tap: (0..w).map(|x| taps(x as f64, k, a.w, cubic)).collect(), rows: vec![], cubic }
     }
     fn wide(&self, y: usize) -> Vec<f32> {
         let (r, c) = (self.a.row(y), self.a.c);
@@ -280,7 +283,7 @@ impl<'a> Up<'a> {
         v
     }
     pub fn row(&mut self, y: usize, out: &mut Vec<f32>) {
-        let (i, t) = taps(y, 1.0 / self.k as f64, self.a.h, self.cubic);
+        let (i, t) = taps(y as f64 + self.oy, self.k, self.a.h, self.cubic);
         let used = |j: usize| t[j] != 0.0;
         self.rows.retain(|r| i.contains(&r.0));
         for j in 0..4 {
@@ -311,7 +314,7 @@ impl<'a> Up<'a> {
 
 /// INTER_CUBIC 任意倍率放大。
 pub fn cubic(a: &F, w: usize, h: usize) -> F {
-    let (tx, ty): (Vec<_>, Vec<_>) = ((0..w).map(|x| taps(x, a.w as f64 / w as f64, a.w, true)).collect(), (0..h).map(|y| taps(y, a.h as f64 / h as f64, a.h, true)).collect());
+    let (tx, ty): (Vec<_>, Vec<_>) = ((0..w).map(|x| taps(x as f64, a.w as f64 / w as f64, a.w, true)).collect(), (0..h).map(|y| taps(y as f64, a.h as f64 / h as f64, a.h, true)).collect());
     let c = a.c;
     let mut m = F::new(w, a.h, c);
     for y in 0..a.h {
